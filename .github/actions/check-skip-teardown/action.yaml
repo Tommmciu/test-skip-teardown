@@ -1,0 +1,102 @@
+name: Check Skip Teardown
+description: Checks if teardown should be skipped based on [skip teardown] flag
+
+inputs:
+  github-token:
+    description: 'GitHub token for API access'
+    required: true
+
+outputs:
+  should-skip-teardown:
+    description: 'Whether to skip teardown (true/false)'
+    value: ${{ steps.check-skip.outputs.should-skip-teardown }}
+
+runs:
+  using: composite
+  steps:
+    - name: Check for skip teardown flag
+      id: check-skip
+      shell: bash
+      env:
+        GITHUB_TOKEN: ${{ inputs.github-token }}
+      run: |
+        set -e
+
+        COMMIT_SHA="${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}"
+        BASE_SHA="${{ github.event.before }}"
+        GITHUB_REPOSITORY="${{ github.repository }}"
+        EVENT_NAME="${{ github.event_name }}"
+        EVENT_ACTION="${{ github.event.action }}"
+        PR_NUMBER="${{ github.event.pull_request.number }}"
+
+        should_skip="false"
+
+        check_skip_flag() {
+          local text="$1"
+          if echo "$text" | grep -qiE '\[skip[- ]teardown\]'; then
+            return 0
+          fi
+          return 1
+        }
+
+        if [[ "$EVENT_NAME" == "pull_request" && -n "$PR_NUMBER" ]]; then
+          echo "Checking pull request #${PR_NUMBER}"
+
+          pr_data=$(curl -s -H "Authorization: Bearer ${GITHUB_TOKEN}" \
+            -H "Accept: application/vnd.github.v3+json" \
+            "https://api.github.com/repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}")
+
+          pr_title=$(echo "$pr_data" | jq -r '.title // ""')
+          if check_skip_flag "$pr_title"; then
+            echo "✓ Found [skip teardown] in PR title"
+            should_skip="true"
+          fi
+
+          if [[ "$should_skip" != "true" ]]; then
+            pr_body=$(echo "$pr_data" | jq -r '.body // ""')
+            if check_skip_flag "$pr_body"; then
+              echo "✓ Found [skip teardown] in PR description"
+              should_skip="true"
+            fi
+          fi
+
+          if [[ "$should_skip" != "true" ]]; then
+            if [[ "$EVENT_ACTION" == "synchronize" && -n "$BASE_SHA" ]]; then
+              echo "Checking commits since last build (${BASE_SHA:0:7}..${COMMIT_SHA:0:7})"
+              compare_data=$(curl -s -H "Authorization: Bearer ${GITHUB_TOKEN}" \
+                -H "Accept: application/vnd.github.v3+json" \
+                "https://api.github.com/repos/${GITHUB_REPOSITORY}/compare/${BASE_SHA}...${COMMIT_SHA}")
+              commits_data=$(echo "$compare_data" | jq '.commits')
+            else
+              echo "Checking all commits in PR"
+              commits_data=$(curl -s -H "Authorization: Bearer ${GITHUB_TOKEN}" \
+                -H "Accept: application/vnd.github.v3+json" \
+                "https://api.github.com/repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}/commits")
+            fi
+
+            commit_count=$(echo "$commits_data" | jq '. | length')
+            echo "Found $commit_count commit(s) to check"
+
+            if [[ "$commit_count" -gt 0 ]]; then
+              for i in $(seq 0 $((commit_count - 1))); do
+                commit_message=$(echo "$commits_data" | jq -r ".[$i].commit.message // \"\"")
+                commit_sha=$(echo "$commits_data" | jq -r ".[$i].sha // \"\"")
+
+                if check_skip_flag "$commit_message"; then
+                  echo "✓ Found [skip teardown] in commit: ${commit_sha:0:7}"
+                  should_skip="true"
+                  break
+                fi
+              done
+            fi
+          fi
+        fi
+
+        echo ""
+        if [[ "$should_skip" == "true" ]]; then
+          echo "🛑 Teardown will be SKIPPED"
+        else
+          echo "✓ No skip flag found - teardown will proceed"
+        fi
+
+        echo "should-skip-teardown=$should_skip" >> $GITHUB_OUTPUT

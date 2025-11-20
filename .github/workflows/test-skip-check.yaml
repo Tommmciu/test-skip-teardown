@@ -1,0 +1,36 @@
+name: Test Skip Teardown Check
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Check if teardown should be skipped
+        id: skip-check
+        uses: ./.github/actions/check-skip-teardown
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Display result
+        run: |
+          echo "==================================="
+          echo "Skip Teardown: ${{ steps.skip-check.outputs.should-skip-teardown }}"
+          echo "==================================="
+
+      - name: Simulate teardown (will run)
+        if: steps.skip-check.outputs.should-skip-teardown != 'true'
+        run: |
+          echo "🚀 Running teardown..."
+          echo "   This would execute: helm uninstall ..."
+
+      - name: Simulate teardown (will skip)
+        if: steps.skip-check.outputs.should-skip-teardown == 'true'
+        run: |
+          echo "🛑 Skipping teardown..."
+          echo "   Environment will remain for debugging"
